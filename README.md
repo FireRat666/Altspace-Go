@@ -14,6 +14,7 @@ To try it, open <https://go.firer.at> in Altspace or Banter.
 - Switches itself off when you are far away, so it costs nothing elsewhere in the world
 - 19×19, 13×13 or 9×9 boards
 - Several independent boards in one world
+- An (i) button on the panel: who made the game, a link to its guide page, and a Donate button
 
 ## Add it to an Altspace world (snippet)
 
