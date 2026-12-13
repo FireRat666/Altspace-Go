@@ -192,6 +192,7 @@
             this.passes = 0;
             this.gameOver = false;
             this.lastMove = null; // [r, c]
+            this.dead = new Set(); // "r,c" of stones marked dead after the game ends by passes
         }
 
         createEmptyBoard() {
@@ -207,6 +208,7 @@
             this.gameOver = false;
             this.lastMove = null;
             this.resigned = null;
+            this.dead = new Set();
         }
 
         loadState(state) {
@@ -223,17 +225,30 @@
             this.gameOver = state.gameOver || false;
             this.lastMove = Array.isArray(state.lastMove) ? state.lastMove : null; // older saves held the turn data here
             this.resigned = state.resigned || null;
+            this.dead = new Set(Array.isArray(state.dead) ? state.dead : []);
+        }
+
+        // After the game ends by passes, players click a group to mark it dead (or alive again).
+        // Dead stones count as captured for the score.
+        toggleDead(row, col) {
+            const colour = this.board[row][col];
+            if (!colour) return false;
+            const group = this.getGroup(this.board, row, col);
+            const keys = group.map(([r, c]) => `${r},${c}`);
+            const makeDead = !this.dead.has(keys[0]);
+            for (const k of keys) { if (makeDead) this.dead.add(k); else this.dead.delete(k); }
+            return true;
         }
 
         // Area scoring (stones on the board plus empty points surrounded only by your stones), with
-        // komi for White. All stones on the board count as alive, so players should capture dead
-        // stones before passing.
+        // komi for White. Stones marked dead are removed first, so their points go to the other side.
         areaScore() {
             const score = { 1: 0, 2: config.komi };
             const seen = new Set();
+            const board = this.board.map((row, r) => row.map((v, c) => this.dead.has(`${r},${c}`) ? 0 : v));
             for (let r = 0; r < this.size; r++) {
                 for (let c = 0; c < this.size; c++) {
-                    const v = this.board[r][c];
+                    const v = board[r][c];
                     if (v) { score[v]++; continue; }
                     if (seen.has(r * this.size + c)) continue;
                     // Flood the empty region and note which colours border it.
@@ -245,7 +260,7 @@
                         const [cr, cc] = stack.pop();
                         count++;
                         for (const [nr, nc] of this.getNeighbors(cr, cc)) {
-                            const nv = this.board[nr][nc];
+                            const nv = board[nr][nc];
                             if (nv) borders.add(nv);
                             else if (!seen.has(nr * this.size + nc)) { seen.add(nr * this.size + nc); stack.push([nr, nc]); }
                         }
@@ -266,6 +281,7 @@
                 gameOver: this.gameOver,
                 lastMove: this.lastMove,
                 resigned: this.resigned || null,
+                dead: [...this.dead],
                 lastModified: Date.now()
             };
         }
@@ -761,6 +777,15 @@
 
     function handleCellClick(row, col) {
         if (syncLocked()) return;
+        const g = state.game;
+        if (g.gameOver) {
+            // Ended by passes: mark dead stones. Only seated players may, or anyone if nobody sits.
+            if (g.resigned || !g.board[row][col] || !panel.isPlayer()) return;
+            g.toggleDead(row, col);
+            state.isSyncing = true; state.syncingSince = Date.now();
+            syncState({ ...g.getState(), moveBy: turnGuard.lastMove });
+            return;
+        }
         const nextState = state.game.simulatePlay(row, col);
         if (nextState) {
             if (!panel.mayMove(state.game.currentPlayer)) return;
@@ -1015,7 +1040,7 @@
             const s = g.areaScore();
             const diff = s[1] - s[2];
             const result = diff === 0 ? "Draw" : `${diff > 0 ? "Black" : "White"} wins by ${Math.abs(diff)}`;
-            return `${result}   B ${s[1]} - W ${s[2]}`;
+            return `${result}   B ${s[1]} - W ${s[2]}   Click dead stones to remove them`;
         }
         const turn = g.currentPlayer === 1 ? "Black's turn" : "White's turn";
         return `${turn}   Captures B ${g.captures[1]} - W ${g.captures[2]}`;
@@ -1095,6 +1120,11 @@
                 const slot = state.slots[r][c];
                 // Ensure slot exists (it should)
                 if(!slot) continue;
+                const dead = cell !== 0 && state.game.dead.has(`${r},${c}`);
+                // Only touch points that changed, so a move on a 19x19 board doesn't redraw 361 points.
+                const shown = `${cell}${dead ? 'd' : ''}`;
+                if (slot.shown === shown) continue;
+                slot.shown = shown;
 
                 // Reset all existing
                 if (slot.sphere) slot.sphere.SetActive(false);
@@ -1104,7 +1134,7 @@
 
                 if (cell === 0) continue;
 
-                if (config.useCustomModels) {
+                if (config.useCustomModels && !dead) {
                      if (cell === 1) {
                         if (!slot.blackModel) {
                              const modelPos = new BS.Vector3(slot.x, slot.y, 0.015);
@@ -1127,14 +1157,14 @@
                             new BS.Vector3(slot.x, slot.y, 0.002 + pieceSize * 0.3), // Resting on the board
                             false, 1.0, `piece_${r}_${c}`
                         );
-                        // Flatten piece
-                        const pt = spherePiece.GetComponent(BS.ComponentType.Transform);
-                        pt.localScale = new BS.Vector3(1, 1, 0.3);
                         await spherePiece.SetLayer(5);
                         slot.sphere = spherePiece;
                      }
                      
                      if (slot.sphere) {
+                        // Flatten piece; a dead stone is drawn at half size.
+                        const pt = slot.sphere.GetComponent(BS.ComponentType.Transform);
+                        if (pt) pt.localScale = dead ? new BS.Vector3(0.5, 0.5, 0.15) : new BS.Vector3(1, 1, 0.3);
                         slot.sphere.SetActive(true);
                         const mat = slot.sphere.GetComponent((BS.ComponentType.Material ?? BS.ComponentType.BanterMaterial));
                         if (mat) {
@@ -1288,10 +1318,21 @@
             P.data = data;
             P.lastActionTime = data.lastActionTime;
             P.seenAt = Date.now();
+            // Every write is marked, so we can tell if it never came back from the space: two people
+            // moving at the same moment both write the whole state, and only the last write stays.
+            const writeId = Math.random().toString(36).slice(2, 10);
+            data.writeId = writeId;
+            P.sent = { id: writeId, confirmed: false };
+            clearTimeout(P.sentTimer);
+            P.sentTimer = setTimeout(() => {
+                if (P.sent && P.sent.id === writeId && !P.sent.confirmed) notice("Your move was lost: someone moved at the same time");
+                P.sent = null;
+            }, 5000);
             return data;
         }
         // Call with every game state loaded from the space.
         function load(data) {
+            if (P.sent && data && data.writeId === P.sent.id) P.sent.confirmed = true;
             P.data = data || null;
             P.seats = (data && data.seats) || {};
             const t = (data && data.lastActionTime) || 0;
@@ -1311,6 +1352,14 @@
         // --- Rules ---
         // True if the local player may move for `side`. Takes over an abandoned seat; otherwise
         // shows a notice and returns false when someone else holds it.
+        // True if the local player holds a seat, or no human holds one.
+        function isPlayer() {
+            const humans = opts.sides.map(x => P.seats[x.id]).filter(seat => seat && !seat.ai);
+            if (!humans.length) return true;
+            const m = me();
+            return !!m && humans.some(seat => String(seat.uid) === m.uid);
+        }
+
         function mayMove(side) {
             const seat = P.seats[side];
             if (!seat) return true;
@@ -1613,7 +1662,7 @@
             writeSeats(seats);
         });
 
-        const api = { build, stamp, load, mayMove, notice, update, clickSeat, clickReset, clickAI };
+        const api = { build, stamp, load, mayMove, isPlayer, notice, update, clickSeat, clickReset, clickAI };
         // For debugging from the browser console: window.__gamePanels[key].debug()
         (window.__gamePanels = window.__gamePanels || {})[opts.key] = {
             ...api,
