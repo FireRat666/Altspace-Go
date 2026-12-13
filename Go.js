@@ -21,6 +21,7 @@
         soundNear: 2.5, // Metres from the game where sounds are at full volume
         soundFar: 10, // Metres from the game where sounds fade out completely
         boardSize: 19, // Standard Go is 19x19
+        komi: 7.5, // Points White gets for moving second (area scoring)
         hideBoard: false,
         useCustomModels: true,
         lighting: 'lit',
@@ -37,7 +38,7 @@
         player1: '#000000',  // Black stone
         player2: '#FFFFFF',  // White stone
         empty: '#FFFFFF',    // Empty slot (invisible)
-        lastMove: '#FF0000'  // Highlight for last move
+        lastMove: '#FF3B30'  // Dot on the stone played last
     };
 
     const PIECE_MODELS = {
@@ -119,6 +120,7 @@
                 addLights: ['add-lights'],
                 useAOBaking: ['use-ao-baking'],
                 boardSize: ['board-size'],
+                komi: ['komi'],
                 piecesOpacity: ['pieces-opacity'],
                 scoreboardPosition: ['scoreboard-position'],
                 scoreboardRotation: ['scoreboard-rotation'],
@@ -159,6 +161,8 @@
         config.hideBoard = getParam('hideBoard', String(config.hideBoard)) === 'true';
         config.instance = getParam('instance', config.instance);
         config.boardSize = parseInt(getParam('boardSize', String(config.boardSize)), 10) || 19;
+        config.komi = parseFloat(getParam('komi', String(config.komi)));
+        if (isNaN(config.komi)) config.komi = 7.5;
         config.useCustomModels = getParam('useCustomModels', String(config.useCustomModels)) === 'true';
         config.lighting = getParam('lighting', config.lighting);
         // 'lit' is a true/false switch (a checkbox in the snippet editor); it overrides 'lighting'.
@@ -202,9 +206,15 @@
             this.passes = 0;
             this.gameOver = false;
             this.lastMove = null;
+            this.resigned = null;
         }
 
         loadState(state) {
+            // A game saved with another board size (the boardSize setting changed): start a fresh board.
+            if (!Array.isArray(state.board) || state.board.length !== this.size || !Array.isArray(state.board[0]) || state.board[0].length !== this.size) {
+                this.reset();
+                return;
+            }
             this.board = state.board;
             this.currentPlayer = state.currentPlayer;
             this.captures = state.captures || { 1: 0, 2: 0 };
@@ -212,6 +222,38 @@
             this.passes = state.passes || 0;
             this.gameOver = state.gameOver || false;
             this.lastMove = Array.isArray(state.lastMove) ? state.lastMove : null; // older saves held the turn data here
+            this.resigned = state.resigned || null;
+        }
+
+        // Area scoring (stones on the board plus empty points surrounded only by your stones), with
+        // komi for White. All stones on the board count as alive, so players should capture dead
+        // stones before passing.
+        areaScore() {
+            const score = { 1: 0, 2: config.komi };
+            const seen = new Set();
+            for (let r = 0; r < this.size; r++) {
+                for (let c = 0; c < this.size; c++) {
+                    const v = this.board[r][c];
+                    if (v) { score[v]++; continue; }
+                    if (seen.has(r * this.size + c)) continue;
+                    // Flood the empty region and note which colours border it.
+                    const stack = [[r, c]];
+                    const borders = new Set();
+                    let count = 0;
+                    seen.add(r * this.size + c);
+                    while (stack.length) {
+                        const [cr, cc] = stack.pop();
+                        count++;
+                        for (const [nr, nc] of this.getNeighbors(cr, cc)) {
+                            const nv = this.board[nr][nc];
+                            if (nv) borders.add(nv);
+                            else if (!seen.has(nr * this.size + nc)) { seen.add(nr * this.size + nc); stack.push([nr, nc]); }
+                        }
+                    }
+                    if (borders.size === 1) score[[...borders][0]] += count;
+                }
+            }
+            return score;
         }
 
         getState() {
@@ -223,6 +265,7 @@
                 passes: this.passes,
                 gameOver: this.gameOver,
                 lastMove: this.lastMove,
+                resigned: this.resigned || null,
                 lastModified: Date.now()
             };
         }
@@ -511,7 +554,9 @@
             resetFreely: () => state.game.gameOver || state.game.board.every(r => r.every(c => c === 0)),
             reset: () => { state.game.reset(); syncState(); },
             getState: () => state.game.getState(),
-            buttons: [{ text: "PASS", color: '#1565c0', onClick: () => handlePass() }],
+            buttons: [{ text: "PASS", color: '#1565c0', onClick: () => handlePass() },
+                      { text: "RESIGN", color: '#6d4c41', onClick: () => handleResign() }],
+            width: 760, // room for PASS and RESIGN
             ai: { levels: ['easy', 'medium'], play: playAI },
             position: [0, config.boardSize * 0.04 + 0.3, 0],
             scale: 0.16
@@ -704,36 +749,60 @@
     // Makes and syncs the AI's move (or pass) for `side`, as a click would.
     function playAI(side, level) {
         const g = state.game;
-        if (g.gameOver || g.currentPlayer !== side || state.isSyncing) return;
+        if (g.gameOver || g.currentPlayer !== side || syncLocked()) return;
         const [r, c] = GoAI.choose(g, side, level);
         const next = g.simulatePlay(r, c) || g.simulatePlay(-1, -1);
         if (!next) return;
-        state.isSyncing = true;
+        state.isSyncing = true; state.syncingSince = Date.now();
         const data = stampMove(next, side);
         data.moveBy.uid = 'ai'; // not the driver's own move, so their turn cooldown doesn't apply
         syncState(data);
     }
 
     function handleCellClick(row, col) {
-        if (state.isSyncing) return;
+        if (syncLocked()) return;
         const nextState = state.game.simulatePlay(row, col);
         if (nextState) {
             if (!panel.mayMove(state.game.currentPlayer)) return;
-            state.isSyncing = true;
+            state.isSyncing = true; state.syncingSince = Date.now();
             if (turnOnCooldown(state.game.currentPlayer)) { state.isSyncing = false; return; }
             syncState(stampMove(nextState, state.game.currentPlayer));
         }
     }
 
+    // Resigns for the side whose turn it is. Needs a second press within 4 seconds, so a stray click
+    // doesn't end the game.
+    let resignArmedAt = 0;
+    function handleResign() {
+        const g = state.game;
+        if (g.gameOver || syncLocked()) return;
+        if (!panel.mayMove(g.currentPlayer)) return;
+        if (Date.now() - resignArmedAt > 4000) {
+            resignArmedAt = Date.now();
+            showTurnNotice(`Press RESIGN again to resign for ${g.currentPlayer === 1 ? "Black" : "White"}`);
+            return;
+        }
+        resignArmedAt = 0;
+        const side = g.currentPlayer;
+        state.isSyncing = true; state.syncingSince = Date.now();
+        syncState(stampMove({ ...g.getState(), gameOver: true, resigned: side, lastMove: g.lastMove }, side));
+    }
+
     function handlePass() {
-        if (state.isSyncing) return;
+        if (syncLocked()) return;
         const nextState = state.game.simulatePlay(-1, -1);
         if (nextState) {
             if (!panel.mayMove(state.game.currentPlayer)) return;
-            state.isSyncing = true;
+            state.isSyncing = true; state.syncingSince = Date.now();
             if (turnOnCooldown(state.game.currentPlayer)) { state.isSyncing = false; return; }
             syncState(stampMove(nextState, state.game.currentPlayer));
         }
+    }
+
+    // True while our last move is on its way. If the space never echoes it back (a dropped write),
+    // unlock after a few seconds instead of leaving the board dead until the next move or a reload.
+    function syncLocked() {
+        return state.isSyncing && Date.now() - (state.syncingSince || 0) < 4000;
     }
 
     const SOUND_FILES = { stone: 4, capture1: 1, capture2: 1, pass: 1, win: 1, reset: 1 }; // name: number of takes
@@ -941,7 +1010,14 @@
 
     function turnStatusText() {
         const g = state.game;
-        const turn = g.gameOver ? "Game over" : (g.currentPlayer === 1 ? "Black's turn" : "White's turn");
+        if (g.gameOver && g.resigned) return `${g.resigned === 1 ? "Black" : "White"} resigned - ${g.resigned === 1 ? "White" : "Black"} wins`;
+        if (g.gameOver) {
+            const s = g.areaScore();
+            const diff = s[1] - s[2];
+            const result = diff === 0 ? "Draw" : `${diff > 0 ? "Black" : "White"} wins by ${Math.abs(diff)}`;
+            return `${result}   B ${s[1]} - W ${s[2]}`;
+        }
+        const turn = g.currentPlayer === 1 ? "Black's turn" : "White's turn";
         return `${turn}   Captures B ${g.captures[1]} - W ${g.captures[2]}`;
     }
 
@@ -973,6 +1049,39 @@
             })();
         }
         return redrawing;
+    }
+
+    // --- Last move marker ---
+    // A small dot on the piece played last, so everyone can see what just changed. Go keeps the last
+    // stone in the game state (lastMove), so it shows for people who join too.
+    let lastMoveMarker = null;
+    let lastMoveMaking = null;
+    async function makeLastMoveMarker(dots, radius, flatten, colorHex) {
+        const root = await new BS.GameObject("LastMoveMarker").Async();
+        await root.SetParent(state.piecesRoot, false);
+        await root.AddComponent(new BS.Transform());
+        for (let i = 0; i < dots.length; i++) {
+            const dot = await createBanterObject(root, BS.GeometryType.SphereGeometry, { radius }, colorHex,
+                new BS.Vector3(...dots[i]), false, 1.0, `last_move_dot_${i}`);
+            dot.GetComponent(BS.ComponentType.Transform).localScale = new BS.Vector3(...flatten);
+        }
+        return root;
+    }
+    async function placeLastMoveMarker(pos, make) {
+        if (!pos) { if (lastMoveMarker) lastMoveMarker.SetActive(false); return; }
+        if (!lastMoveMarker) {
+            lastMoveMaking = lastMoveMaking || make();
+            lastMoveMarker = await lastMoveMaking;
+        }
+        lastMoveMarker.GetComponent(BS.ComponentType.Transform).localPosition = pos;
+        lastMoveMarker.SetActive(true);
+    }
+
+    function lastMovePos() {
+        const cell = state.game.lastMove;
+        const slot = cell && state.slots[cell[0]] && state.slots[cell[0]][cell[1]];
+        if (!slot || !state.game.board[cell[0]][cell[1]]) return null;
+        return new BS.Vector3(slot.x, slot.y, 0.032);
     }
 
     async function renderVisuals() {
@@ -1036,7 +1145,7 @@
                 }
             }
         }
-        // Optional: Could add UI text for captures here
+        await placeLastMoveMarker(lastMovePos(), () => makeLastMoveMarker([[0, 0, 0]], 0.012, [1, 1, 0.4], COLORS.lastMove));
         if (state.game.gameOver) {
             console.log("Game Over. Captures:", state.game.captures);
         }
@@ -1145,7 +1254,7 @@
     // can click the AI's seat to take it over.
     function createGamePanel(opts) {
         const scene = BS.BanterScene.GetInstance();
-        const P = { seats: {}, lastActionTime: 0, data: null, ui: null, building: null, culled: false, notice: '', noticeTimer: null };
+        const P = { seats: {}, lastActionTime: 0, seenAt: 0, data: null, ui: null, building: null, culled: false, notice: '', noticeTimer: null };
         const v3 = a => Array.isArray(a) ? new BS.Vector3(...a) : a;
 
         const me = () => {
@@ -1155,10 +1264,12 @@
         const AI_UID = 'ai';
         const isAI = side => !!(P.seats[side] && P.seats[side].ai);
         const present = uid => !!uid && (String(uid) === AI_UID || (scene.localUser && String(scene.localUser.uid) === String(uid)) || !!(scene.users && scene.users[uid]));
-        // Idle: it is that side's turn and nothing has happened for lockTimeout seconds.
+        // Idle: it is that side's turn and nothing has happened for lockTimeout seconds. Timed on this
+        // device's clock from when the last action arrived here, because players' clocks can be minutes
+        // apart and lastActionTime comes from whoever wrote it.
         const idle = side => {
             if (!(config.lockTimeout > 0) || isAI(side) || opts.turn() !== side || !P.lastActionTime) return false;
-            return Date.now() - P.lastActionTime > config.lockTimeout * 1000;
+            return Date.now() - P.seenAt > config.lockTimeout * 1000;
         };
         const free = side => { const s = P.seats[side]; return !s || !present(s.uid) || idle(side); };
         const isHost = () => {
@@ -1176,13 +1287,16 @@
             data.lastActionTime = Date.now();
             P.data = data;
             P.lastActionTime = data.lastActionTime;
+            P.seenAt = Date.now();
             return data;
         }
         // Call with every game state loaded from the space.
         function load(data) {
             P.data = data || null;
             P.seats = (data && data.seats) || {};
-            P.lastActionTime = (data && data.lastActionTime) || 0;
+            const t = (data && data.lastActionTime) || 0;
+            if (t !== P.lastActionTime) P.seenAt = Date.now();
+            P.lastActionTime = t;
             update();
             checkAI();
         }
@@ -1376,7 +1490,7 @@
                 }).Async();
                 const bb = await obj.AddComponent(new BS.BanterBillboard({ smoothing: 1, enableXAxis: false, enableYAxis: true }));
                 bb.enableXAxis = false;
-                const panel = await obj.AddComponent(new BS.BanterUI(new BS.Vector2(650, 270), false));
+                const panel = await obj.AddComponent(new BS.BanterUI(new BS.Vector2(opts.width || 650, 270), false));
                 const clear = { backgroundColor: 'rgba(0,0,0,0)' };
                 const rootEl = panel.CreateVisualElement();
                 await rootEl.Async();
