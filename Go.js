@@ -162,7 +162,7 @@
         config.instance = getParam('instance', config.instance);
         config.boardSize = parseInt(getParam('boardSize', String(config.boardSize)), 10) || 19;
         config.komi = parseFloat(getParam('komi', String(config.komi)));
-        if (isNaN(config.komi)) config.komi = 7.5;
+        if (!Number.isFinite(config.komi)) config.komi = 7.5;
         config.useCustomModels = getParam('useCustomModels', String(config.useCustomModels)) === 'true';
         config.lighting = getParam('lighting', config.lighting);
         // 'lit' is a true/false switch (a checkbox in the snippet editor); it overrides 'lighting'.
@@ -305,7 +305,7 @@
                     previousBoardHash: this.previousBoardHash, // Pass doesn't change board hash for Ko
                     passes: nextPasses,
                     gameOver: nextPasses >= 2, // Game over on 2 consecutive passes
-                    lastMove: null,
+                    lastMove: this.lastMove, // the last stone keeps its marker through passes
                     lastModified: Date.now()
                 };
             }
@@ -573,7 +573,15 @@
             turn: () => state.game.gameOver ? null : state.game.currentPlayer,
             status: turnStatusText,
             resetFreely: () => state.game.gameOver || state.game.board.every(r => r.every(c => c === 0)),
-            reset: () => { state.game.reset(); syncState(); },
+            // Writes a fresh board but keeps showing the current one: it clears when the write comes back, so
+            // a reset that is lost leaves nothing unsaved on this board.
+            reset: () => {
+                const saved = state.game.getState();
+                state.game.reset();
+                const fresh = state.game.getState();
+                state.game.loadState(saved);
+                syncState(fresh);
+            },
             getState: () => state.game.getState(),
             buttons: [{ text: "PASS", color: '#1565c0', onClick: () => handlePass() },
                       { text: "RESIGN", color: '#6d4c41', onClick: () => handleResign() }],
@@ -807,7 +815,8 @@
     function handleResign() {
         const g = state.game;
         if (g.gameOver || syncLocked()) return;
-        if (!panel.mayMove(g.currentPlayer)) return;
+        // The first press only checks (it mustn't take a seat); the second one takes it, if allowed.
+        if (!panel.couldMove(g.currentPlayer)) { panel.mayMove(g.currentPlayer); return; }
         if (turnOnCooldown(g.currentPlayer)) return; // as for PASS and placing a stone
         const key = `${g.currentPlayer}|${g.passes}|${g.board.map(row => row.join('')).join('/')}`;
         if (!resignArmed || resignArmed.key !== key || Date.now() - resignArmed.at > 4000) {
@@ -816,6 +825,7 @@
             return;
         }
         resignArmed = null;
+        if (!panel.mayMove(g.currentPlayer)) return;
         const side = g.currentPlayer;
         state.isSyncing = true; state.syncingSince = Date.now();
         syncState(stampMove({ ...g.getState(), gameOver: true, resigned: side, lastMove: g.lastMove }, side));
@@ -1215,7 +1225,7 @@
             try {
                 const data = JSON.parse(val);
                 state.game.loadState(data);
-                loadLastMove(data);
+                loadLastMove(state.game.rejected ? null : data); // a rejected board's turn data isn't ours
                 panel.load(state.game.rejected ? { ...data, ...state.game.getState() } : data);
                 updateVisuals();
             } catch (e) { console.error("Failed to parse Go state", e); }
@@ -1235,7 +1245,7 @@
                     try {
                         const data = JSON.parse(val);
                         state.game.loadState(data);
-                        loadLastMove(data);
+                        loadLastMove(state.game.rejected ? null : data);
                         panel.load(state.game.rejected ? { ...data, ...state.game.getState() } : data);
                         updateVisuals();
                         state.isSyncing = false;
@@ -1364,7 +1374,8 @@
             const contains = new Set();
             const base = builtOn ? P.sent.find(w => w.id === builtOn) : null;
             if (base) { contains.add(base.id); for (const id of base.contains) contains.add(id); }
-            if (isBoardKind(kind) && opts.optimistic) for (const id of P.localMoves) contains.add(id);
+            if (isBoardKind(kind) && kind !== 'reset' && opts.optimistic) for (const id of P.localMoves) contains.add(id);
+            if (kind === 'reset') P.localMoves = []; // a reset replaces the board: earlier local moves aren't part of it
             const entry = { id: writeId, kind, contains, changes: seatChanges(data.seats) };
             entry.kinds = [kind, ...P.sent.filter(w => contains.has(w.id)).map(w => w.kind)];
             entry.timer = setTimeout(() => lost(entry), 5000);
@@ -1459,6 +1470,16 @@
             return !!m && humans.some(seat => String(seat.uid) === m.uid);
         }
 
+        // True if the local player could move for `side` now (their seat, a free seat or no seat),
+        // without taking the seat or showing a notice.
+        function couldMove(side) {
+            const seat = P.seats[side];
+            if (!seat) return true;
+            if (seat.ai) return false;
+            const m = me();
+            return !!m && (String(seat.uid) === m.uid || free(side));
+        }
+
         function mayMove(side) {
             const seat = P.seats[side];
             if (!seat) return true;
@@ -1535,7 +1556,7 @@
             const m = me();
             if (!m) return notice("Could not find your user id");
             const humans = opts.sides.filter(s => P.seats[s.id] && !P.seats[s.id].ai && present(P.seats[s.id].uid));
-            if (!opts.resetFreely() && !humans.some(s => String(P.seats[s.id].uid) === m.uid) && !isHost()) {
+            if (!opts.resetFreely() && humans.length > 0 && !humans.some(s => String(P.seats[s.id].uid) === m.uid) && !isHost()) {
                 return notice("Only the seated players can change the AI");
             }
             const aiSide = opts.sides.find(s => isAI(s.id));
@@ -1765,7 +1786,7 @@
             writeSeats(seats);
         });
 
-        const api = { build, stamp, load, idleIn, mayMove, isPlayer, notice, update, clickSeat, clickReset, clickAI };
+        const api = { build, stamp, load, idleIn, mayMove, couldMove, isPlayer, notice, update, clickSeat, clickReset, clickAI };
         // For debugging from the browser console: window.__gamePanels[key].debug()
         (window.__gamePanels = window.__gamePanels || {})[opts.key] = {
             ...api,
