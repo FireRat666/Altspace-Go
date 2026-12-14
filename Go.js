@@ -230,14 +230,17 @@
 
         // After the game ends by passes, players click a group to mark it dead (or alive again).
         // Dead stones count as captured for the score.
-        toggleDead(row, col) {
+        // Returns the dead list with the group at (row, col) toggled, or null for an empty point.
+        // The game's own list is left alone: it changes when the write comes back from the space.
+        toggledDead(row, col) {
             const colour = this.board[row][col];
-            if (!colour) return false;
+            if (!colour) return null;
             const group = this.getGroup(this.board, row, col);
             const keys = group.map(([r, c]) => `${r},${c}`);
-            const makeDead = !this.dead.has(keys[0]);
-            for (const k of keys) { if (makeDead) this.dead.add(k); else this.dead.delete(k); }
-            return true;
+            const dead = new Set(this.dead);
+            const makeDead = !dead.has(keys[0]);
+            for (const k of keys) { if (makeDead) dead.add(k); else dead.delete(k); }
+            return [...dead];
         }
 
         // Area scoring (stones on the board plus empty points surrounded only by your stones), with
@@ -781,9 +784,10 @@
         if (g.gameOver) {
             // Ended by passes: mark dead stones. Only seated players may, or anyone if nobody sits.
             if (g.resigned || !g.board[row][col] || !panel.isPlayer()) return;
-            g.toggleDead(row, col);
+            const dead = g.toggledDead(row, col);
+            if (!dead) return;
             state.isSyncing = true; state.syncingSince = Date.now();
-            syncState({ ...g.getState(), moveBy: turnGuard.lastMove });
+            syncState({ ...g.getState(), dead, moveBy: turnGuard.lastMove }, 'dead');
             return;
         }
         const nextState = state.game.simulatePlay(row, col);
@@ -1047,9 +1051,9 @@
         return `${turn}   Captures B ${g.captures[1]} - W ${g.captures[2]}`;
     }
 
-    function syncState(newState) {
+    function syncState(newState, kind) {
         const key = `go_game_${config.instance}`;
-        const data = panel.stamp(newState || state.game.getState());
+        const data = panel.stamp(newState || state.game.getState(), kind);
         BS.BanterScene.GetInstance().SetPublicSpaceProps({ [key]: JSON.stringify(data) });
     }
 
@@ -1341,7 +1345,12 @@
             data.writeId = writeId;
             P.lastSeenKey = writeId; // our own echo isn't a new action
             const base = builtOn ? P.sent.find(w => w.id === builtOn) : null;
-            const entry = { id: writeId, kind, covers: base ? [builtOn, ...base.covers] : [] };
+            const covers = base ? [builtOn, ...base.covers] : [];
+            // Seat and VS AI changes still on their way are in P.seats, so any write carries them too: it
+            // settles them when it comes back (but not earlier moves, which it doesn't contain).
+            for (const w of P.sent) if (w.seats && !covers.includes(w.id) && sameSeats(w.seats, data.seats)) covers.push(w.id);
+            if (kind === 'move' && ((data.lastMove && data.lastMove.uid === 'ai') || (data.moveBy && data.moveBy.uid === 'ai'))) kind = 'aimove';
+            const entry = { id: writeId, kind, covers, seats: kind === 'seats' || kind === 'ai' ? { ...data.seats } : null };
             entry.timer = setTimeout(() => {
                 const k = P.sent.indexOf(entry);
                 if (k < 0) return;
@@ -1349,13 +1358,23 @@
                 notice(LOST[kind] || LOST.move);
                 // Show the seats last seen in the space again (unless a newer write of ours is still on its
                 // way), so the next click retries the change that didn't land.
-                if (!P.sent.length) { P.seats = { ...P.observedSeats }; update(); }
+                if (!P.sent.length) {
+                    P.seats = { ...P.observedSeats };
+                    update();
+                    if (opts.onLost) opts.onLost(); // e.g. put back a board the game changed before the write
+                }
             }, 5000);
             P.sent.push(entry);
             return data;
         }
+        // True if every side set in `mine` has the same seat in `seats`.
+        function sameSeats(mine, seats) {
+            return Object.keys(mine).every(k => JSON.stringify(mine[k] || null) === JSON.stringify((seats || {})[k] || null));
+        }
         const LOST = {
-            move: "Your move didn't go through: someone else wrote at the same moment. Try again",
+            move: "Your move didn't go through: someone else wrote at the same moment. Make it again",
+            aimove: "The AI's move didn't go through. It will move again",
+            dead: "Marking those stones didn't go through. Click them again",
             seats: "Your seat change didn't go through. Try again",
             ai: "The VS AI change didn't go through. Press VS AI again"
         };
