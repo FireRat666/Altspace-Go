@@ -1321,7 +1321,7 @@
     // can click the AI's seat to take it over.
     function createGamePanel(opts) {
         const scene = BS.BanterScene.GetInstance();
-        const P = { seats: {}, lastActionTime: 0, seenAt: 0, data: null, ui: null, building: null, culled: false, notice: '', noticeTimer: null, sent: [], obs: { data: null, seats: {}, key: null, seenAt: 0 }, localMoves: [], lostKinds: [], nextKind: null };
+        const P = { seats: {}, lastActionTime: 0, seenAt: 0, data: null, ui: null, building: null, culled: false, notice: '', noticeTimer: null, sent: [], obs: { data: null, seats: {}, key: null, seenAt: 0 }, localMoves: [], lostKinds: [], nextKind: null, edited: null, seq: 0 };
         const v3 = a => Array.isArray(a) ? new BS.Vector3(...a) : a;
 
         const me = () => {
@@ -1362,9 +1362,11 @@
         const isBoardKind = kind => kind === 'move' || kind === 'aimove' || kind === 'reset' || kind === 'dead';
         const sameSeat = (a, b) => JSON.stringify(a || null) === JSON.stringify(b || null);
         // The sides whose seat in `seats` differs from the observed seats, with their new seat.
-        function seatChanges(seats) {
+        // `edited`: sides the write itself set, kept as changes even where they match the observed seat (a
+        // release of a seat whose claim is still on its way must be seen as that seat empty).
+        function seatChanges(seats, edited) {
             const changes = {};
-            for (const s of opts.sides) if (!sameSeat((seats || {})[s.id], P.obs.seats[s.id])) changes[s.id] = (seats || {})[s.id] || null;
+            for (const s of opts.sides) if (!sameSeat((seats || {})[s.id], P.obs.seats[s.id]) || (edited && edited.includes(s.id))) changes[s.id] = (seats || {})[s.id] || null;
             return changes;
         }
         const keeps = (changes, seats) => Object.keys(changes).every(k => sameSeat(changes[k], (seats || {})[k]));
@@ -1383,7 +1385,14 @@
             if (base) { contains.add(base.id); for (const id of base.contains) contains.add(id); }
             if (isBoardKind(kind) && kind !== 'reset' && opts.optimistic) for (const id of P.localMoves) contains.add(id);
             if (kind === 'reset') P.localMoves = []; // a reset replaces the board: earlier local moves aren't part of it
-            const entry = { id: writeId, kind, contains, changes: seatChanges(data.seats) };
+            const entry = { id: writeId, kind, contains, changes: seatChanges(data.seats, P.edited), seq: ++P.seq };
+            P.edited = null;
+            // The resets this write carries (its own, or those of pending writes it is built on) until one is seen.
+            entry.resets = new Map(kind === 'reset' ? [[writeId, entry.seq]] : []);
+            for (const w of P.sent) if (contains.has(w.id)) for (const [r, s] of w.resets) entry.resets.set(r, s);
+            // Same move from the same observed position (e.g. PASS pressed again while the first is on its way):
+            // the echo of either settles both.
+            if (isBoardKind(kind)) entry.sig = `${kind}|${P.obs.key}|${JSON.stringify(data, (k, v) => ['writeId', 'lastActionTime', 'seats', 'lastModified', 'at'].includes(k) ? undefined : v)}`;
             entry.kinds = [kind, ...P.sent.filter(w => contains.has(w.id)).map(w => w.kind)];
             entry.timer = setTimeout(() => lost(entry), 5000);
             P.sent.push(entry);
@@ -1431,8 +1440,22 @@
             const id = data && data.writeId;
             const hit = id ? P.sent.find(w => w.id === id) : null;
             const done = new Set(hit ? [hit.id, ...hit.contains] : []);
+            if (hit && hit.sig) for (const w of P.sent) if (w.sig === hit.sig) done.add(w.id);
             for (const w of P.sent) if (!isBoardKind(w.kind) && keeps(w.changes, data && data.seats)) done.add(w.id);
-            const resetDone = P.sent.some(w => done.has(w.id) && w.kind === 'reset');
+            // Resets this state shows: only a write of ours seen in the space confirms one, never a seat match.
+            const confirmed = hit ? new Map(hit.resets) : new Map();
+            const resetDone = confirmed.size > 0;
+            for (const w of P.sent) for (const r of confirmed.keys()) w.resets.delete(r);
+            // Our board writes made before a confirmed reset were on the replaced board: retire them, without a notice.
+            const resetSeq = Math.max(0, ...confirmed.values());
+            for (const w of P.sent) if (!done.has(w.id) && isBoardKind(w.kind) && w.seq < resetSeq && !w.resets.size) done.add(w.id);
+            // A confirmed seat change replaces our older pending changes of the same side, so they aren't replayed.
+            const seen = P.sent.filter(w => done.has(w.id));
+            for (const w of P.sent) {
+                if (done.has(w.id)) continue;
+                for (const c of seen) if (c.seq > w.seq) for (const k of Object.keys(c.changes)) delete w.changes[k];
+                if (!isBoardKind(w.kind) && !w.resets.size && !Object.keys(w.changes).length) done.add(w.id);
+            }
             for (const w of P.sent) if (done.has(w.id)) clearTimeout(w.timer);
             P.sent = P.sent.filter(w => !done.has(w.id));
             const t = (data && data.lastActionTime) || 0;
@@ -1452,6 +1475,7 @@
             checkAI();
         }
         function writeSeats(seats, kind = 'seats') {
+            P.edited = opts.sides.filter(s => !sameSeat(seats[s.id], P.seats[s.id])).map(s => s.id);
             P.seats = seats;
             // Built on the observed state, unless a move of ours is still on its way (then on that move, so
             // this write carries it rather than undoing it).
@@ -1484,7 +1508,8 @@
         // True while our reset is on its way on a board that only clears when it comes back: a move now
         // would be made on the old game.
         function resetPending() {
-            return !opts.optimistic && P.sent.some(w => w.kind === 'reset');
+            // A seat write built on the reset carries it too: locked until one of them is seen or all are lost.
+            return !opts.optimistic && P.sent.some(w => w.resets.size);
         }
         function couldMove(side) {
             if (resetPending()) return false;
