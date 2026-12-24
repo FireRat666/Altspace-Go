@@ -15,6 +15,7 @@ To try it, open <https://go.firer.at> in Altspace or Banter.
 - 19×19, 13×13 or 9×9 boards
 - Several independent boards in one world
 - An (i) button on the panel: who made the game, a link to its guide page, and a Donate button
+- A bar under the panel moves it: click the bar, take the panel where you want it, and click again to put it down. On desktop the scroll wheel brings it closer or sends it further. Each player moves only their own copy, until they reload the world
 
 ## Add it to an Altspace world (snippet)
 
@@ -93,7 +94,7 @@ Settings can also go in the URL, as in older setups: `https://go.firer.at/Go.js?
 | `lighting` |  | `lit` | Older form of `lit`: `lit` or `unlit`. `lit` wins if both are set. |
 | `addLights` | `add-lights` | `false` | With `lit="true"`, `true` adds a directional light, for worlds that have no lights of their own. |
 | `useAOBaking` | `use-ao-baking` | `false` | Bakes ambient occlusion onto the board. |
-| `scoreboardPosition` | `scoreboard-position` | `0 0 0` | Position of the UI panel, relative to the board. `0 0 0` puts it just above the board. The panel turns to face each player. |
+| `scoreboardPosition` | `scoreboard-position` | `0 0 0` | Position of the UI panel, relative to the board. `0 0 0` puts it just above the board. The panel turns to face each player. Each player can move their own copy with the bar under it. |
 | `scoreboardRotation` | `scoreboard-rotation` | `0 0 0` | UI panel rotation. |
 | `scoreboardScale` | `scoreboard-scale` | `1` | UI panel size: `1` is normal, `2` twice as big. It also grows with the board's `scale`. |
 
