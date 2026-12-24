@@ -582,6 +582,7 @@
             root: () => state.root,
             buildBoard,
             clearBoard: () => {
+                drawGen++; // a draw still running stops (see fresh)
                 state.root = state.piecesRoot = lastMoveMarker = lastMoveMaking = null;
                 state.slots = [];
                 state.cells = [];
@@ -656,7 +657,18 @@
         return [type, null, w, h, d];
     }
 
+    // Objects made while the board is deleted (a draw still running when the player walked away) are deleted
+    // at once, and the draw that made them stops: it would otherwise work on the cleared board (see clearBoard).
+    let drawGen = 0;
+    const STALE = new Error("board deleted");
+    function fresh(gen, obj) {
+        if (gen === drawGen) return obj;
+        try { if (obj) obj.Destroy(); } catch (e) { }
+        throw STALE;
+    }
+
     async function createBanterObject(parent, type, dims, colorHex, pos, hasCollider = false, opacity = 1.0, cacheBust = null) {
+        const gen = drawGen; // (see fresh)
         const obj = await new BS.GameObject("Geo").Async();
         if (parent) {
             await obj.SetParent(parent, false);
@@ -682,7 +694,7 @@
             await obj.AddComponent(new BS.BoxCollider(true, new BS.Vector3(0, 0, 0), colSize));
             await obj.SetLayer(5);
         }
-        return obj;
+        return fresh(gen, obj);
     }
 
     async function createClickableCollider(parent, size, pos) {
@@ -697,6 +709,7 @@
     }
 
     async function createCustomPiece(parent, type, pos) {
+        const gen = drawGen; // (see fresh)
         const modelName = PIECE_MODELS[type];
         if (!modelName) return null;
 
@@ -727,7 +740,7 @@
             try { piece.Destroy(); } catch (err) { }
             return null;
         }
-        return piece;
+        return fresh(gen, piece);
     }
 
     // --- AI ---
@@ -1133,7 +1146,8 @@
                 try {
                     while (redrawAgain && state.shown) {
                         redrawAgain = false;
-                        await renderVisuals();
+                        try { await renderVisuals(); }
+                        catch (e) { if (e === STALE) break; throw e; } // the board was deleted meanwhile
                     }
                 } finally {
                     redrawing = null;
@@ -1149,6 +1163,7 @@
     let lastMoveMarker = null;
     let lastMoveMaking = null;
     async function makeLastMoveMarker(dots, radius, flatten, colorHex) {
+        const gen = drawGen; // (see fresh)
         const root = await new BS.GameObject("LastMoveMarker").Async();
         try {
             await root.SetParent(state.piecesRoot, false);
@@ -1163,7 +1178,7 @@
             try { root.Destroy(); } catch (err) { }
             throw e;
         }
-        return root;
+        return fresh(gen, root);
     }
     // `where` gives the marker's position, asked again after building it: the board may have moved on
     // (a reset, another move) while the marker was being made.
@@ -1175,7 +1190,7 @@
             // the next move tries again.
             lastMoveMaking = lastMoveMaking || make();
             try { lastMoveMarker = await lastMoveMaking; }
-            catch (e) { console.warn("Last-move marker failed", e); lastMoveMaking = null; return; }
+            catch (e) { if (e !== STALE) console.warn("Last-move marker failed", e); lastMoveMaking = null; return; }
             if (!lastMoveMarker) { lastMoveMaking = null; return; }
         }
         const pos = where();
@@ -1193,6 +1208,7 @@
 
     let drawRetryTimer = null;
     async function renderVisuals() {
+        const gen = drawGen;
         let failed = 0; // points left undrawn
         if (!state.piecesRoot) return;
         const gap = .08; 
@@ -1201,6 +1217,7 @@
         for (let r = 0; r < config.boardSize; r++) {
             for (let c = 0; c < config.boardSize; c++) {
                 const cell = state.game.board[r][c];
+                if (gen !== drawGen) return;
                 const slot = state.slots[r][c];
                 // Ensure slot exists (it should)
                 if(!slot) continue;
@@ -1264,7 +1281,7 @@
                         failed--;
                      }
                 }
-                } catch (e) { console.warn(`Go: drawing point ${r},${c} failed`, e); }
+                } catch (e) { if (e === STALE) throw e; console.warn(`Go: drawing point ${r},${c} failed`, e); }
             }
         }
         // Points that didn't draw (e.g. a custom model that didn't load) are tried again a few times, each time
@@ -1274,6 +1291,7 @@
         if (failed > 0) {
             let wait = 0;
             for (let r = 0; r < config.boardSize; r++) for (let c = 0; c < config.boardSize; c++) {
+                if (gen !== drawGen) return;
                 const slot = state.slots[r][c];
                 if (!slot || slot.shown !== null) continue;
                 const cell = state.game.board[r][c];
@@ -2663,6 +2681,8 @@
                 P.culled = false;
                 await opts.redraw();
                 await build();
+                // (a panel that failed to build counts as a failed build: deleted and tried again)
+                if (!config.hideUI && !P.ui) throw new Error("the panel wasn't built");
             } catch (e) {
                 retryAt = steadyNow() + 10000;
                 await deleteGame(); // whatever was built of it
