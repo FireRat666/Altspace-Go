@@ -11,6 +11,7 @@ To try it, open <https://go.firer.at> in Altspace or Banter.
 - Captures, suicide prevention and the ko rule
 - A floating panel showing whose turn it is, with captures, seats, Pass, Reset and Mute
 - Seat locking: claim a side so only you can move it. While a game is under way only its seated players can reset it (or anyone, once a seat is left idle or empty)
+- VS AI button: puts a computer player (Easy or Medium) in a free seat. Press it again for Medium, and once more after Medium to take the AI out. In a game under way only its seated players can change it (or anyone, when no person is seated)
 - Switches itself off when you are far away, so it costs nothing elsewhere in the world
 - 19×19, 13×13 or 9×9 boards
 - Several independent boards in one world
