@@ -276,7 +276,7 @@
 <tr><td><code>lighting</code></td><td></td><td><code>lit</code></td><td>Older form of <code>lit</code>: <code>lit</code> or <code>unlit</code>. <code>lit</code> wins if both are set.</td></tr>
 <tr><td><code>addLights</code></td><td><code>add-lights</code></td><td><code>false</code></td><td>With <code>lit="true"</code>, <code>true</code> adds a directional light, for worlds that have no lights of their own.</td></tr>
 <tr><td><code>useAOBaking</code></td><td><code>use-ao-baking</code></td><td><code>false</code></td><td>Bakes ambient occlusion onto the board.</td></tr>
-<tr><td><code>scoreboardPosition</code></td><td><code>scoreboard-position</code></td><td><code>0 0 0</code></td><td>Position of the UI panel, relative to the board. <code>0 0 0</code> puts it just above the board. The panel turns to face each player.</td></tr>
+<tr><td><code>scoreboardPosition</code></td><td><code>scoreboard-position</code></td><td><code>0 0 0</code></td><td>Position of the UI panel, relative to the board. <code>0 0 0</code> puts it just above the board. The panel turns to face each player. Each player can move their own copy with the bar under it.</td></tr>
 <tr><td><code>scoreboardRotation</code></td><td><code>scoreboard-rotation</code></td><td><code>0 0 0</code></td><td>UI panel rotation.</td></tr>
 <tr><td><code>scoreboardScale</code></td><td><code>scoreboard-scale</code></td><td><code>1</code></td><td>UI panel size: <code>1</code> is normal, <code>2</code> twice as big. It also grows with the board's <code>scale</code>.</td></tr>
 </tbody></table></div>
@@ -294,7 +294,9 @@
           <li>Captures, suicide prevention and the ko rule</li>
           <li>A floating panel showing whose turn it is, with captures, seats, Pass, Reset and Mute</li>
           <li>An <strong>(i)</strong> button on the panel: who made the game, this guide, and a Donate button</li>
+          <li>A bar under the panel moves it: click the bar, take the panel where you want it, and click again to put it down. On desktop the scroll wheel brings it closer or sends it further. Each player moves only their own copy, until they reload the world</li>
           <li>Seat locking: claim a side so only you can move it. While a game is under way only its seated players can reset it (or anyone, once a seat is left idle or empty)</li>
+          <li>VS AI button: puts a computer player (Easy or Medium) in a free seat. Press it again for Medium, and once more after Medium to take the AI out. In a game under way only its seated players can change it (or anyone, when no person is seated)</li>
           <li>Switches itself off when you are far away, so it costs nothing elsewhere in the world</li>
           <li>19×19, 13×13 or 9×9 boards</li>
           <li>Several independent boards in one world</li>
@@ -387,9 +389,14 @@
             transform.localPosition = new BS.Vector3(0, -0.05, 0); // Flush with 0
         }
 
-        window.addEventListener("bs-loaded", async () => {
+        // bs-loaded may have fired before this script ran: then build the floor now (as Rummy 10 does)
+        if (window.BS) {
             createFloor();
-        });
+        } else {
+            window.addEventListener("bs-loaded", async () => {
+                createFloor();
+            });
+        }
     </script>
     <!-- 
        Go embed
